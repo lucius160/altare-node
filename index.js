@@ -2,11 +2,14 @@
 // Altare Singapore node: VLESS+WS (Xray) behind a Node front door.
 // - Public port serves a Clash subscription at /sub-<secret> and proxies
 //   WebSocket upgrades to Xray on localhost.
+// - /r-<secret>/... reverse-proxies to https://jarvisai.to/... (streaming,
+//   SSE-safe) for clients whose exit IP is blocked by that site's CDN.
 // - cloudflared quick tunnel gives a second, TLS entry on 443 in case the
 //   direct plaintext port is blocked by the client network.
 // - UUID/secret persist in state.json so restarts keep the same subscription.
 const fs = require('fs');
 const http = require('http');
+const https = require('https');
 const net = require('net');
 const path = require('path');
 const crypto = require('crypto');
@@ -154,9 +157,47 @@ function subscriptionYaml() {
   ].join('\n');
 }
 
+function relayJarvis(req, res, upstreamPath) {
+  const headers = Object.assign({}, req.headers);
+  delete headers.host;
+  delete headers.connection;
+  delete headers['transfer-encoding'];
+  headers.host = 'jarvisai.to';
+  const upstream = https.request({
+    hostname: 'jarvisai.to',
+    port: 443,
+    path: upstreamPath,
+    method: req.method,
+    headers,
+  }, (upRes) => {
+    const outHeaders = Object.assign({}, upRes.headers);
+    delete outHeaders.connection;
+    delete outHeaders['transfer-encoding'];
+    res.writeHead(upRes.statusCode, outHeaders);
+    upRes.pipe(res);
+    upRes.on('error', () => res.destroy());
+  });
+  upstream.setTimeout(0);
+  upstream.on('error', (e) => {
+    log('relay error', req.method, upstreamPath, e.message);
+    if (!res.headersSent) {
+      res.writeHead(502, { 'Content-Type': 'text/plain; charset=utf-8' });
+      res.end('relay upstream error');
+    } else {
+      res.destroy();
+    }
+  });
+  req.on('aborted', () => upstream.destroy());
+  req.on('error', () => upstream.destroy());
+  req.pipe(upstream);
+}
+
 function startFrontDoor() {
+  const relayPrefix = '/r-' + state.secret + '/';
   const server = http.createServer((req, res) => {
-    if (req.url === '/sub-' + state.secret) {
+    if (req.url.startsWith(relayPrefix)) {
+      relayJarvis(req, res, '/' + req.url.slice(relayPrefix.length));
+    } else if (req.url === '/sub-' + state.secret) {
       res.writeHead(200, { 'Content-Type': 'text/yaml; charset=utf-8' });
       res.end(subscriptionYaml());
     } else if (req.url === '/healthz') {
