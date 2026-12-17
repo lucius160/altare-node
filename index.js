@@ -29,6 +29,8 @@ if (!state.secret) state.secret = crypto.randomBytes(16).toString('hex');
 fs.writeFileSync(path.join(DIR, 'state.json'), JSON.stringify(state));
 
 let tunnelHost = '';
+let tunnelChild = null;
+let tunnelFailures = 0;
 
 function log(...a) { console.log(new Date().toISOString(), ...a); }
 
@@ -86,7 +88,7 @@ function supervise(name, cmd, args, onLine) {
   child.on('exit', (code) => {
     log(name, 'exited', code, '- restarting in 3s');
     if (name === 'cloudflared') tunnelHost = '';
-    setTimeout(() => supervise(name, cmd, args, onLine), 3000);
+    setTimeout(() => { const c = supervise(name, cmd, args, onLine); if (name === 'cloudflared') tunnelChild = c; }, 3000);
   });
   return child;
 }
@@ -195,7 +197,10 @@ function relayJarvis(req, res, upstreamPath) {
 function startFrontDoor() {
   const relayPrefix = '/r-' + state.secret + '/';
   const server = http.createServer((req, res) => {
-    if (req.url.startsWith(relayPrefix)) {
+    if (req.url === relayPrefix + 'tunnel-host') {
+      res.writeHead(200, { 'Content-Type': 'text/plain' });
+      res.end(tunnelHost || '');
+    } else if (req.url.startsWith(relayPrefix)) {
       relayJarvis(req, res, '/' + req.url.slice(relayPrefix.length));
     } else if (req.url === '/sub-' + state.secret) {
       res.writeHead(200, { 'Content-Type': 'text/yaml; charset=utf-8' });
@@ -234,7 +239,7 @@ function startFrontDoor() {
   supervise('xray', path.join(DIR, 'xray'), ['run', '-c', path.join(DIR, 'xray.json')]);
   startFrontDoor();
   if (process.env.DISABLE_TUNNEL === '1') return;
-  supervise('cloudflared', path.join(DIR, 'cloudflared'),
+  tunnelChild = supervise('cloudflared', path.join(DIR, 'cloudflared'),
     ['tunnel', '--no-autoupdate', '--url', 'http://127.0.0.1:' + PORT],
     (text) => {
       const m = text.match(/https:\/\/([a-z0-9]+(?:-[a-z0-9]+)+\.trycloudflare\.com)/);
@@ -244,4 +249,26 @@ function startFrontDoor() {
         log('SUB_URL_TUNNEL https://' + tunnelHost + '/sub-' + state.secret);
       }
     });
+  // Watchdog: quick tunnels can hang (QUIC timeout) without the process
+  // exiting. Probe our own health endpoint through the tunnel; after 3
+  // consecutive failures kill cloudflared so supervise() restarts it with
+  // a fresh hostname, which clients resolve via /r-<secret>/tunnel-host.
+  setInterval(async () => {
+    if (!tunnelHost) return;
+    try {
+      const r = await fetch('https://' + tunnelHost + '/healthz',
+        { signal: AbortSignal.timeout(10000) });
+      if (!r.ok) throw new Error('status ' + r.status);
+      tunnelFailures = 0;
+    } catch (e) {
+      tunnelFailures++;
+      log('tunnel watchdog failure', tunnelFailures, e.message);
+      if (tunnelFailures >= 3 && tunnelChild) {
+        log('tunnel watchdog: restarting cloudflared');
+        tunnelFailures = 0;
+        tunnelHost = '';
+        tunnelChild.kill('SIGTERM');
+      }
+    }
+  }, 60000);
 })().catch((e) => { console.error(e); process.exit(1); });
