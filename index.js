@@ -194,10 +194,60 @@ function relayJarvis(req, res, upstreamPath) {
   req.pipe(upstream);
 }
 
+function saveState() {
+  fs.writeFileSync(path.join(DIR, 'state.json'), JSON.stringify(state));
+}
+
+// GemLatch fixed-address redirector: Gemini holds a stable URL on this
+// container's HTTPS domain; we 307 to the PC's current quick-tunnel host.
+// Targets are updated by the PC watchdog via POST /gl-set-<secret>.
+function handleGl(req, res) {
+  const setPath = '/gl-set-' + state.secret;
+  if (req.url === setPath && req.method === 'POST') {
+    let body = '';
+    req.on('data', (c) => { body += c; if (body.length > 4096) req.destroy(); });
+    req.on('end', () => {
+      try {
+        const { name, target } = JSON.parse(body);
+        if (!/^[a-z0-9-]{1,32}$/.test(name || '')) throw new Error('bad name');
+        const u = new URL(target);
+        if (u.protocol !== 'https:' || !u.hostname.endsWith('.trycloudflare.com')) {
+          throw new Error('bad target');
+        }
+        state.glTargets = state.glTargets || {};
+        state.glTargets[name] = 'https://' + u.hostname;
+        saveState();
+        log('gl target', name, '->', u.hostname);
+        res.writeHead(200, { 'Content-Type': 'text/plain' });
+        res.end('ok');
+      } catch (e) {
+        res.writeHead(400, { 'Content-Type': 'text/plain' });
+        res.end('bad request: ' + e.message);
+      }
+    });
+    return true;
+  }
+  const m = req.url.match(/^\/gl-([a-z0-9-]{1,32})-([0-9a-f]{32})(\/.*)?$/);
+  if (m && m[2] === state.secret) {
+    const target = (state.glTargets || {})[m[1]];
+    if (!target) {
+      res.writeHead(503, { 'Content-Type': 'text/plain' });
+      res.end('no target registered');
+      return true;
+    }
+    res.writeHead(307, { Location: target + (m[3] || '/') });
+    res.end();
+    return true;
+  }
+  return false;
+}
+
 function startFrontDoor() {
   const relayPrefix = '/r-' + state.secret + '/';
   const server = http.createServer((req, res) => {
-    if (req.url === relayPrefix + 'tunnel-host') {
+    if (handleGl(req, res)) {
+      return;
+    } else if (req.url === relayPrefix + 'tunnel-host') {
       res.writeHead(200, { 'Content-Type': 'text/plain' });
       res.end(tunnelHost || '');
     } else if (req.url.startsWith(relayPrefix)) {
