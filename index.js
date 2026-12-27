@@ -235,8 +235,26 @@ function handleGl(req, res) {
       res.end('no target registered');
       return true;
     }
-    res.writeHead(307, { Location: target + (m[3] || '/') });
-    res.end();
+    // Reverse-proxy (Gemini's MCP client does not follow redirects).
+    const t = new URL(target);
+    const headers = Object.assign({}, req.headers, { host: t.hostname });
+    delete headers['content-length'];
+    const upstream = https.request({
+      hostname: t.hostname,
+      port: 443,
+      path: m[3] || '/',
+      method: req.method,
+      headers,
+    }, (up) => {
+      res.writeHead(up.statusCode, up.headers);
+      up.pipe(res);
+    });
+    upstream.on('error', (e) => {
+      log('gl proxy error', m[1], e.message);
+      if (!res.headersSent) res.writeHead(502, { 'Content-Type': 'text/plain' });
+      res.end('upstream error');
+    });
+    req.pipe(upstream);
     return true;
   }
   return false;
